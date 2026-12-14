@@ -38,7 +38,7 @@ final class AppModel: ObservableObject {
             case .loading: "Finding lyrics…"
             case .loaded(.timed): "Synced lyrics"
             case .loaded(.plain): "Plain lyrics"
-            case .loaded(.instrumental): "Instrumental"
+            case .loaded(.instrumental): "LRCLIB has no lyrics for this recording"
             case .loaded(.missing): "Lyrics unavailable for this track"
             case .unavailable: "Couldn’t reach LRCLIB"
             case .retryAfter: "LRCLIB asked us to wait"
@@ -55,7 +55,8 @@ final class AppModel: ObservableObject {
 
         var overlayStatus: String? {
             switch self {
-            case .idle, .loaded(.timed), .loaded(.instrumental): nil
+            case .idle, .loaded(.timed): nil
+            case .loaded(.instrumental): "No lyrics in LRCLIB"
             case .loaded(.plain): "Plain lyrics · Open Lyrics Reader"
             case .loaded(.missing): "No synced lyrics found"
             default: title
@@ -63,7 +64,7 @@ final class AppModel: ObservableObject {
         }
 
         var canRetry: Bool {
-            self == .unavailable || self == .loaded(.missing)
+            self == .unavailable || self == .loaded(.missing) || self == .loaded(.instrumental)
         }
     }
 

@@ -52,17 +52,10 @@ actor LyricsProvider {
             .map { try JSONDecoder().decode(Record.self, from: $0).lyrics } ?? .missing
         let result: LyricsResult
         switch exact {
-        case .timed, .instrumental:
+        case .timed:
             result = exact
-        case .plain:
-            // A successful plain-text match is still available if the optional search fails.
-            if case .timed(let timeline) = try? await search(for: track, title: title) {
-                result = .timed(timeline)
-            } else {
-                result = exact
-            }
-        case .missing:
-            result = try await search(for: track, title: title)
+        case .plain, .missing, .instrumental:
+            result = try await findTimedAlternative(for: track, title: title, startingWith: exact)
         }
         try Task.checkCancellation()
 
@@ -73,16 +66,44 @@ actor LyricsProvider {
         return result
     }
 
-    private func search(for track: Track, title: URLQueryItem) async throws -> LyricsResult {
+    private func findTimedAlternative(for track: Track, title: URLQueryItem, startingWith exact: LyricsResult) async throws -> LyricsResult {
+        var best = exact
+        var searches = [[title]]
+        let album = Self.normalizedAlbum(track.album)
+        let words = Self.normalized(track.title).split(separator: " ")
+        if !album.isEmpty, words.count > 1, let keyword = words.max(by: { $0.count < $1.count }) {
+            searches.append([
+                URLQueryItem(name: "track_name", value: String(keyword)),
+                URLQueryItem(name: "album_name", value: album)
+            ])
+        }
+
+        for query in searches {
+            do {
+                let candidate = try await search(for: track, query: query)
+                if case .timed = candidate { return candidate }
+                if best == .missing { best = candidate }
+                if case .plain = candidate, best == .instrumental { best = candidate }
+            } catch {
+                try Task.checkCancellation()
+                if best != .missing { return best }
+                throw error
+            }
+        }
+        return best
+    }
+
+    private func search(for track: Track, query: [URLQueryItem]) async throws -> LyricsResult {
         guard track.duration > 0,
-              let data = try await request(searchURL, query: [title]) else { return .missing }
+              let data = try await request(searchURL, query: query) else { return .missing }
         let records = try JSONDecoder().decode([Record].self, from: data)
-        let trackTitle = Self.normalized(track.title)
+        let trackTitle = Self.normalized(track.title).replacingOccurrences(of: " ", with: "")
         let trackArtists = Self.artistNames(track.artist)
         let trackAlbum = Self.normalizedAlbum(track.album)
 
         let matches = records.compactMap { record -> (result: LyricsResult, score: Int, drift: Double)? in
-            guard let name = record.trackName, Self.normalized(name) == trackTitle,
+            guard let name = record.trackName,
+                  Self.normalized(name).replacingOccurrences(of: " ", with: "") == trackTitle,
                   let duration = record.duration, abs(duration - track.duration) <= 3 else { return nil }
 
             let albumMatches = !trackAlbum.isEmpty && record.albumName.map(Self.normalizedAlbum) == trackAlbum
@@ -152,7 +173,7 @@ actor LyricsProvider {
     }
 
     private static func artistNames(_ artists: String) -> Set<String> {
-        Set(artists.components(separatedBy: CharacterSet(charactersIn: ",;"))
+        Set(artists.components(separatedBy: CharacterSet(charactersIn: ",;|"))
             .map(normalized).filter { !$0.isEmpty })
     }
 
@@ -176,12 +197,11 @@ actor LyricsProvider {
         let plainLyrics: String?
 
         var lyrics: LyricsResult {
-            if instrumental == true { return .instrumental }
             if let syncedLyrics, let timeline = LyricTimeline(lrc: syncedLyrics) { return .timed(timeline) }
             if let plain = plainLyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !plain.isEmpty {
                 return .plain(plain)
             }
-            return .missing
+            return instrumental == true ? .instrumental : .missing
         }
     }
 }

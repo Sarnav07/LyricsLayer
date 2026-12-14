@@ -63,6 +63,27 @@ import Testing
     #expect(try await fixtureProvider(exact: "/plain", search: "/unavailable").lyrics(for: track) == .plain("Plain lyric"))
 }
 
+@Test func instrumentalFlagDoesNotHideTimedLyricsFromAnAlternateTitle() async throws {
+    let output = [
+        "playing", "spotify:track:fixture", "Laung Da Lashkara",
+        "Mahalakshmi Iyer, Hard Kaur, Jassi", "Patiala House", "304000", "60000"
+    ].joined(separator: "\u{001f}")
+    guard case .active(let sample) = try #require(PlaybackReading(scriptOutput: output)) else {
+        Issue.record("Expected playback metadata")
+        return
+    }
+
+    let provider = fixtureProvider(exact: "/instrumental", search: "/variant-search")
+    guard case .timed(let timeline) = try await provider.lyrics(for: sample.track) else {
+        Issue.record("Expected the soundtrack spelling variant to supply timing")
+        return
+    }
+    #expect(timeline.lyrics(at: 60).current == "Timed fixture")
+
+    let noMatch = fixtureProvider(exact: "/instrumental", search: "/missing")
+    #expect(try await noMatch.lyrics(for: sample.track) == .instrumental)
+}
+
 private func fixtureProvider(exact: String, search: String) -> LyricsProvider {
     LyricsProvider(
         session: fixtureSession(),
@@ -112,6 +133,21 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         case "/plain":
             status = 200
             body = #"{"plainLyrics":"Plain lyric"}"#
+        case "/instrumental":
+            status = 200
+            body = #"{"instrumental":true,"syncedLyrics":null,"plainLyrics":null}"#
+        case "/variant-search":
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if query.contains(URLQueryItem(name: "track_name", value: "lashkara")),
+               query.contains(URLQueryItem(name: "album_name", value: "patiala house")) {
+                status = 200
+                body = #"""
+                [
+                    {"trackName":"Laungda Lashkara Remix","albumName":"Patiala House","duration":304,"syncedLyrics":"[01:00]Incorrect remix"},
+                    {"trackName":"Laungda Lashkara","artistName":"Mahalakshmi Iyer | Hard Kaur | Jassi","duration":304,"syncedLyrics":"[01:00]Timed fixture"}
+                ]
+                """#
+            }
         case "/soundtrack-search":
             status = 200
             body = #"""
