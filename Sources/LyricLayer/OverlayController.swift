@@ -79,7 +79,11 @@ final class OverlayController {
 
         guard let screen = preset.placement.displayID.flatMap({ id in NSScreen.screens.first { $0.displayID == id } })
             ?? NSScreen.main ?? NSScreen.screens.first else { return }
-        host.rootView = OverlayView(preset: preset, content: model.overlay, editing: positioning)
+        host.rootView = OverlayView(
+            preset: preset, content: model.overlay, editing: positioning,
+            palette: preset.usesAutomaticColors ? model.foregroundPalette : nil,
+            pageColor: model.activePageColor?.color
+        )
         panel.ignoresMouseEvents = !positioning
         panel.positioning = positioning
         if !positioning || !panel.isVisible || panel.positionedPresetID != preset.id || !panel.wasPositioning {
@@ -124,10 +128,15 @@ private struct OverlayView: View {
     let preset: Preset
     let content: AppModel.OverlayContent?
     let editing: Bool
+    var palette: OverlayPalette?
+    var pageColor: TextColor?
 
     var body: some View {
         let isCard = preset.style == .card
-        let textColor = Color(red: preset.textColor.red, green: preset.textColor.green, blue: preset.textColor.blue)
+        let textColor = preset.textColor.swiftUIColor
+        let lyricColor = pageColor?.swiftUIColor ?? palette?.foreground.swiftUIColor ?? textColor
+        let nextColor = pageColor?.swiftUIColor.opacity(0.82) ?? palette?.secondary.swiftUIColor ?? textColor.opacity(0.66)
+        let lyricShadow = palette == nil && pageColor == nil ? Color.clear : Color.black.opacity(0.82)
         let hasLyric = content?.line != nil
         let current = content?.line ?? content?.title ?? "Lyrics appear here"
         VStack(alignment: isCard ? .leading : .center, spacing: isCard ? 5 : 0) {
@@ -148,7 +157,8 @@ private struct OverlayView: View {
 
             Text(current)
                 .font(.system(size: preset.fontSize, weight: hasLyric ? .semibold : .medium, design: preset.font.design))
-                .foregroundStyle(textColor)
+                .foregroundStyle(hasLyric ? lyricColor : textColor)
+                .shadow(color: hasLyric ? lyricShadow : .clear, radius: 1.5, y: 1)
                 .lineLimit(isCard ? 2 : 1)
                 .truncationMode(.tail)
                 .accessibilityLabel(Text(current))
@@ -156,7 +166,15 @@ private struct OverlayView: View {
             if isCard, let next = content?.next {
                 Text(next)
                     .font(.system(size: max(11, preset.fontSize * 0.71), design: preset.font.design))
-                    .foregroundStyle(textColor.opacity(0.66))
+                    .foregroundStyle(nextColor)
+                    .shadow(color: lyricShadow, radius: 1.5, y: 1)
+                    .lineLimit(1)
+            }
+
+            if let status = content?.status {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(textColor.opacity(0.72))
                     .lineLimit(1)
             }
         }
@@ -164,16 +182,25 @@ private struct OverlayView: View {
         .padding(.vertical, isCard ? 12 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isCard ? .leading : .center)
         .background {
-            RoundedRectangle(cornerRadius: isCard ? 17 : 14)
-                .fill(Color(red: 0.055, green: 0.072, blue: 0.105).opacity(editing ? max(0.5, preset.backgroundOpacity) : preset.backgroundOpacity))
+            if !preset.usesAutomaticColors {
+                RoundedRectangle(cornerRadius: isCard ? 17 : 14)
+                    .fill(Color(red: 0.055, green: 0.072, blue: 0.105)
+                        .opacity(editing ? max(0.5, preset.overlayBackgroundOpacity) : preset.overlayBackgroundOpacity))
+            }
         }
         .overlay {
-            RoundedRectangle(cornerRadius: isCard ? 17 : 14)
-                .strokeBorder(editing ? Color.accentColor : .white.opacity(preset.backgroundOpacity * 0.14),
-                              style: StrokeStyle(lineWidth: 1, dash: editing ? [4, 4] : []))
+            if editing || preset.overlayBackgroundOpacity > 0 {
+                RoundedRectangle(cornerRadius: isCard ? 17 : 14)
+                    .strokeBorder(editing ? Color.accentColor : .white.opacity(preset.overlayBackgroundOpacity * 0.14),
+                                  style: StrokeStyle(lineWidth: 1, dash: editing ? [4, 4] : []))
+            }
         }
         .padding(3)
     }
+}
+
+extension TextColor {
+    var swiftUIColor: Color { Color(.sRGB, red: red, green: green, blue: blue) }
 }
 
 extension LyricFont {

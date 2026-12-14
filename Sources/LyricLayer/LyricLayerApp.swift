@@ -41,6 +41,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let menu = NSMenu()
     private var statusItem: NSStatusItem?
     private var timer: Timer?
+    private var nextForegroundCheck: TimeInterval = 0
     private var settingsWindow: NSWindow?
     private var lyricsWindow: NSWindow?
 
@@ -88,6 +89,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let track = model.track {
             let title = track.artist.isEmpty ? track.title : "\(track.title) — \(track.artist)"
             add(String(title.prefix(64)), action: nil)
+            if let status = model.lyricState.overlayStatus { add(status, action: nil) }
+            if model.lyricState.canRetry { add("Retry Lyrics Lookup", action: #selector(retryLyrics)) }
         }
         if model.connection != .ready && model.connection != .connecting {
             add(model.connection == .denied ? "Spotify Permission…" : "Connect Spotify", action: #selector(connectSpotify))
@@ -107,6 +110,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         menu.addItem(.separator())
         add(model.preferences.overlayHidden ? "Show Overlay" : "Hide Overlay", action: #selector(toggleOverlay))
+        if model.activePreset.style != .hidden {
+            let name = model.foregroundName.map { "Match App Colors · \($0)" } ?? "Match Foreground App Colors"
+            let match = add(name, action: #selector(toggleAppColors))
+            match.state = model.activePreset.usesAutomaticColors ? .on : .off
+            if let choice = model.activePageColor {
+                add("Saved Lyric Color · \(choice.name)", action: nil)
+            }
+        }
         let move = add(
             overlay.isPositioning ? "Finish Positioning" : "Reposition Overlay…",
             action: #selector(togglePositioning)
@@ -117,6 +128,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         menu.addItem(.separator())
         add("Settings…", action: #selector(showSettings), key: ",")
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            add("LyricLayer \(version)", action: nil)
+        }
         add("Quit LyricLayer", action: #selector(quit), key: "q")
     }
 
@@ -178,6 +192,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         present(lyricsWindow)
     }
 
+    @objc private func retryLyrics() { model.retryLyrics() }
+
     private func makeWindow<Content: View>(title: String, size: CGSize, view: Content) -> NSWindow {
         let window = NSWindow(
             contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .closable, .resizable],
@@ -195,10 +211,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         window?.makeKeyAndOrderFront(nil)
     }
 
-    @objc private func tick(_ timer: Timer) { model.tick() }
+    @objc private func tick(_ timer: Timer) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now >= nextForegroundCheck {
+            model.foregroundChanged(to: NSWorkspace.shared.frontmostApplication)
+            nextForegroundCheck = now + 0.35
+        }
+        model.tick(now: now)
+    }
+    @objc private func toggleAppColors() { model.toggleActivePresetColors() }
     @objc private func quit() { NSApp.terminate(nil) }
     @objc private func willSleep(_ notification: Notification) { model.setSuspended(true) }
-    @objc private func didWake(_ notification: Notification) { model.setSuspended(false) }
+    @objc private func didWake(_ notification: Notification) {
+        nextForegroundCheck = 0
+        model.setSuspended(false)
+    }
     @objc private func screensChanged(_ notification: Notification) { overlay.screensChanged() }
 
     @objc private func appActivated(_ notification: Notification) {

@@ -16,9 +16,15 @@ actor LyricsProvider {
     private var retryAfter: Date?
     private let session: URLSession
     private let baseURL: URL
+    private let searchURL: URL
 
-    init(session: URLSession? = nil, baseURL: URL = URL(string: "https://lrclib.net/api/get")!) {
+    init(
+        session: URLSession? = nil,
+        baseURL: URL = URL(string: "https://lrclib.net/api/get")!,
+        searchURL: URL = URL(string: "https://lrclib.net/api/search")!
+    ) {
         self.baseURL = baseURL
+        self.searchURL = searchURL
         if let session {
             self.session = session
         } else {
@@ -30,21 +36,81 @@ actor LyricsProvider {
         }
     }
 
-    func lyrics(for track: Track) async throws -> LyricsResult {
+    func lyrics(for track: Track, refresh: Bool = false) async throws -> LyricsResult {
         guard track.supportsLookup else { return .missing }
         let now = Date()
-        if let cached = cache[track.id], cached.expires > now { return cached.result }
-        if let retryAfter, retryAfter > now { throw LyricsLookupError.retryAfter(retryAfter) }
+        if !refresh, let cached = cache[track.id], cached.expires > now { return cached.result }
 
-        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        var query = [
-            URLQueryItem(name: "track_name", value: track.title),
-            URLQueryItem(name: "artist_name", value: track.artist)
-        ]
+        let title = URLQueryItem(name: "track_name", value: track.title)
+        var query = [title, URLQueryItem(name: "artist_name", value: track.artist)]
         if !track.album.isEmpty { query.append(URLQueryItem(name: "album_name", value: track.album)) }
         if (1...3600).contains(track.duration) {
             query.append(URLQueryItem(name: "duration", value: String(Int(track.duration.rounded()))))
         }
+
+        let exact = try await request(baseURL, query: query)
+            .map { try JSONDecoder().decode(Record.self, from: $0).lyrics } ?? .missing
+        let result: LyricsResult
+        switch exact {
+        case .timed, .instrumental:
+            result = exact
+        case .plain:
+            // A successful plain-text match is still available if the optional search fails.
+            if case .timed(let timeline) = try? await search(for: track, title: title) {
+                result = .timed(timeline)
+            } else {
+                result = exact
+            }
+        case .missing:
+            result = try await search(for: track, title: title)
+        }
+        try Task.checkCancellation()
+
+        cache[track.id] = Cached(result: result, expires: Date().addingTimeInterval(result == .missing ? 300 : 3600))
+        if cache.count > 100, let oldest = cache.min(by: { $0.value.expires < $1.value.expires }) {
+            cache.removeValue(forKey: oldest.key)
+        }
+        return result
+    }
+
+    private func search(for track: Track, title: URLQueryItem) async throws -> LyricsResult {
+        guard track.duration > 0,
+              let data = try await request(searchURL, query: [title]) else { return .missing }
+        let records = try JSONDecoder().decode([Record].self, from: data)
+        let trackTitle = Self.normalized(track.title)
+        let trackArtists = Self.artistNames(track.artist)
+        let trackAlbum = Self.normalizedAlbum(track.album)
+
+        let matches = records.compactMap { record -> (result: LyricsResult, score: Int, drift: Double)? in
+            guard let name = record.trackName, Self.normalized(name) == trackTitle,
+                  let duration = record.duration, abs(duration - track.duration) <= 3 else { return nil }
+
+            let albumMatches = !trackAlbum.isEmpty && record.albumName.map(Self.normalizedAlbum) == trackAlbum
+            let artists = Self.artistNames(record.artistName ?? "")
+            let sharedArtists = artists.intersection(trackArtists)
+            guard albumMatches || !sharedArtists.isEmpty else { return nil }
+
+            let result = record.lyrics
+            let formatScore: Int
+            switch result {
+            case .timed: formatScore = 8
+            case .plain: formatScore = 4
+            case .instrumental: formatScore = 0
+            case .missing: return nil
+            }
+            let score = formatScore + (albumMatches ? 4 : 0)
+                + (artists == trackArtists ? 2 : 0) + (sharedArtists.isEmpty ? 0 : 1)
+            return (result, score, abs(duration - track.duration))
+        }
+        return matches.sorted {
+            $0.score == $1.score ? $0.drift < $1.drift : $0.score > $1.score
+        }.first?.result ?? .missing
+    }
+
+    private func request(_ endpoint: URL, query: [URLQueryItem]) async throws -> Data? {
+        if let retryAfter, retryAfter > Date() { throw LyricsLookupError.retryAfter(retryAfter) }
+
+        var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)
         components?.queryItems = query
         if let encoded = components?.percentEncodedQuery {
             components?.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
@@ -57,21 +123,11 @@ actor LyricsProvider {
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw LyricsLookupError.unavailable }
 
-        let result: LyricsResult
         switch http.statusCode {
         case 200:
-            let record = try JSONDecoder().decode(Record.self, from: data)
-            if record.instrumental == true {
-                result = .instrumental
-            } else if let synced = record.syncedLyrics, let timeline = LyricTimeline(lrc: synced) {
-                result = .timed(timeline)
-            } else if let plain = record.plainLyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !plain.isEmpty {
-                result = .plain(plain)
-            } else {
-                result = .missing
-            }
+            return data
         case 404:
-            result = .missing
+            return nil
         case 429, 503:
             let minimum = http.statusCode == 429 ? 30.0 : 2.0
             let delay = Self.retryDelay(http.value(forHTTPHeaderField: "Retry-After"), fallback: minimum, now: Date())
@@ -82,11 +138,22 @@ actor LyricsProvider {
             throw LyricsLookupError.unavailable
         }
 
-        cache[track.id] = Cached(result: result, expires: Date().addingTimeInterval(result == .missing ? 300 : 3600))
-        if cache.count > 100, let oldest = cache.min(by: { $0.value.expires < $1.value.expires }) {
-            cache.removeValue(forKey: oldest.key)
-        }
-        return result
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func normalizedAlbum(_ album: String) -> String {
+        normalized(album.replacing(/(?i)\s*(?:\(|\[|-)\s*original (?:motion picture |film )?soundtrack\s*(?:\)|\])?\s*$/, with: ""))
+    }
+
+    private static func artistNames(_ artists: String) -> Set<String> {
+        Set(artists.components(separatedBy: CharacterSet(charactersIn: ",;"))
+            .map(normalized).filter { !$0.isEmpty })
     }
 
     private static func retryDelay(_ header: String?, fallback: Double, now: Date) -> Double {
@@ -100,8 +167,21 @@ actor LyricsProvider {
     }
 
     private struct Record: Decodable {
+        let trackName: String?
+        let artistName: String?
+        let albumName: String?
+        let duration: Double?
         let instrumental: Bool?
         let syncedLyrics: String?
         let plainLyrics: String?
+
+        var lyrics: LyricsResult {
+            if instrumental == true { return .instrumental }
+            if let syncedLyrics, let timeline = LyricTimeline(lrc: syncedLyrics) { return .timed(timeline) }
+            if let plain = plainLyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !plain.isEmpty {
+                return .plain(plain)
+            }
+            return .missing
+        }
     }
 }

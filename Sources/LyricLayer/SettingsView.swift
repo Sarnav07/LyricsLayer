@@ -4,7 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LayerSettingsView: View {
-    private enum Tab { case layouts, rules, spotify }
+    private enum Tab { case layouts, rules, pageColors, spotify }
 
     @ObservedObject var model: AppModel
     let reposition: (UUID) -> Void
@@ -25,6 +25,8 @@ struct LayerSettingsView: View {
         TabView(selection: $tab) {
             layouts.tabItem { Label("Layouts", systemImage: "rectangle.on.rectangle") }.tag(Tab.layouts)
             rules.tabItem { Label("App Rules", systemImage: "square.grid.2x2") }.tag(Tab.rules)
+            PageColorsView(model: model)
+                .tabItem { Label("Page Colors", systemImage: "paintpalette") }.tag(Tab.pageColors)
             playback.tabItem { Label("Spotify", systemImage: "music.note") }.tag(Tab.spotify)
         }
         .padding(.top, 5)
@@ -82,9 +84,24 @@ struct LayerSettingsView: View {
                         } maximumValueLabel: {
                             Text("900")
                         }
-                        ColorPicker("Text Color", selection: textColorBinding(for: preset), supportsOpacity: false)
-                        Slider(value: presetBinding(preset, \.backgroundOpacity), in: 0...1, step: 0.05) {
-                            Text("Background Opacity")
+                        Toggle("Match Foreground App Colors", isOn: Binding(
+                            get: { selectedPreset?.usesAutomaticColors ?? preset.usesAutomaticColors },
+                            set: { presetBinding(preset, \.automaticColors).wrappedValue = $0 }
+                        ))
+                        if preset.usesAutomaticColors {
+                            LabeledContent(model.foregroundName ?? "App Palette") {
+                                HStack(spacing: 5) {
+                                    paletteSwatch(model.foregroundPalette.foreground)
+                                    paletteSwatch(model.foregroundPalette.secondary)
+                                }
+                                .accessibilityHidden(true)
+                            }
+                            LabeledContent("Background", value: "Transparent")
+                        } else {
+                            ColorPicker("Text Color", selection: textColorBinding(for: preset), supportsOpacity: false)
+                            Slider(value: presetBinding(preset, \.backgroundOpacity), in: 0...1, step: 0.01) {
+                                Text("Background Opacity")
+                            }
                         }
                         Button("Reposition Overlay…") { reposition(preset.id) }
                     }
@@ -172,7 +189,7 @@ struct LayerSettingsView: View {
                     if model.lyricState.plainText != nil {
                         Button("Open Lyrics Reader", action: openReader)
                     }
-                    if model.lyricState == .unavailable {
+                    if model.lyricState.canRetry {
                         Button("Retry Lyrics Lookup", action: model.retryLyrics)
                     }
                 } else {
@@ -217,6 +234,13 @@ struct LayerSettingsView: View {
             guard let converted = NSColor(selection).usingColorSpace(.sRGB) else { return }
             color.wrappedValue = TextColor(red: converted.redComponent, green: converted.greenComponent, blue: converted.blueComponent)
         }
+    }
+
+    private func paletteSwatch(_ color: TextColor) -> some View {
+        Circle()
+            .fill(color.swiftUIColor)
+            .overlay { Circle().strokeBorder(.primary.opacity(0.25)) }
+            .frame(width: 14, height: 14)
     }
 
     private func ruleBinding(id: String, rule: AppRule) -> Binding<UUID> {

@@ -57,8 +57,17 @@ public struct Preset: Identifiable, Codable, Equatable, Sendable {
     public var font: LyricFont = .system
     public var fontSize: Double
     public var textColor = TextColor()
+    public var automaticColors: Bool?
     public var backgroundOpacity: Double = 0.88
     public var placement: OverlayPlacement
+
+    public var usesAutomaticColors: Bool {
+        automaticColors ?? true
+    }
+
+    public var overlayBackgroundOpacity: Double {
+        usesAutomaticColors ? 0 : backgroundOpacity
+    }
 
     public init(
         id: UUID = UUID(), name: String, style: LayoutStyle, width: Double = 490,

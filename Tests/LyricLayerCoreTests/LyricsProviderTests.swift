@@ -16,7 +16,7 @@ import Testing
 @Test func lookupHandlesMissingLyricsAndHonorsRateLimitAcrossTracks() async throws {
     let original = try fixtureTrack(id: "spotify:track:one")
     let next = try fixtureTrack(id: "spotify:track:two")
-    let missing = LyricsProvider(session: fixtureSession(), baseURL: URL(string: "https://fixture.invalid/missing")!)
+    let missing = fixtureProvider(exact: "/missing", search: "/missing")
     #expect(try await missing.lyrics(for: original) == .missing)
 
     let throttled = LyricsProvider(session: fixtureSession(), baseURL: URL(string: "https://fixture.invalid/throttled")!)
@@ -34,6 +34,41 @@ import Testing
     } catch LyricsLookupError.retryAfter(let date) {
         #expect(date == nextAllowed)
     }
+}
+
+@Test func searchRestoresSyncedLyricsWhenArtistCreditsDiffer() async throws {
+    let output = [
+        "playing", "spotify:track:soundtrack", "Tere Naina",
+        "Shankar-Ehsaan-Loy, Shafqat Amanat Ali", "My Name Is Khan (Original Motion Picture Soundtrack)",
+        "278100", "63000"
+    ].joined(separator: "\u{001f}")
+    guard case .active(let sample) = try #require(PlaybackReading(scriptOutput: output)) else {
+        Issue.record("Expected playback metadata")
+        return
+    }
+
+    for exact in ["/missing", "/plain"] {
+        let result = try await fixtureProvider(exact: exact, search: "/soundtrack-search").lyrics(for: sample.track)
+        guard case .timed(let timeline) = result else {
+            Issue.record("Expected a timed match after \(exact)")
+            continue
+        }
+        #expect(timeline.lyrics(at: 63).current == "Matching recording")
+    }
+}
+
+@Test func searchRejectsUnrelatedRecordingsAndKeepsPlainLyricsIfOffline() async throws {
+    let track = try fixtureTrack(id: "spotify:track:demo")
+    #expect(try await fixtureProvider(exact: "/missing", search: "/soundtrack-search").lyrics(for: track) == .missing)
+    #expect(try await fixtureProvider(exact: "/plain", search: "/unavailable").lyrics(for: track) == .plain("Plain lyric"))
+}
+
+private func fixtureProvider(exact: String, search: String) -> LyricsProvider {
+    LyricsProvider(
+        session: fixtureSession(),
+        baseURL: URL(string: "https://fixture.invalid" + exact)!,
+        searchURL: URL(string: "https://fixture.invalid" + search)!
+    )
 }
 
 private func fixtureSession() -> URLSession {
@@ -74,6 +109,20 @@ private final class FixtureProtocol: URLProtocol, @unchecked Sendable {
         case "/throttled":
             status = 429
             headers["Retry-After"] = "60"
+        case "/plain":
+            status = 200
+            body = #"{"plainLyrics":"Plain lyric"}"#
+        case "/soundtrack-search":
+            status = 200
+            body = #"""
+            [
+              {"trackName":"Tere Naina","artistName":"Different Artist","duration":278,"syncedLyrics":"[01:03]Unrelated"},
+              {"trackName":"Tere Naina","artistName":"Shafqat Amanat Ali","albumName":"My Name Is Khan","duration":242,"syncedLyrics":"[01:03]Different length"},
+              {"trackName":"Tere Naina","artistName":"Shafqat Amanat Ali","albumName":"My Name Is Khan","duration":278,"syncedLyrics":"[01:03]Matching recording"}
+            ]
+            """#
+        case "/unavailable":
+            status = 500
         default:
             break
         }

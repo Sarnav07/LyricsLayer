@@ -2,7 +2,6 @@ import Foundation
 import LyricLayerCore
 
 enum SpotifyReadError: LocalizedError {
-    case notInstalled
     case permissionDenied
     case timeout
     case unreadable
@@ -10,7 +9,6 @@ enum SpotifyReadError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .notInstalled: "Spotify Desktop could not be found on this Mac."
         case .permissionDenied: "Spotify access is disabled in System Settings → Privacy & Security → Automation."
         case .timeout: "Spotify took too long to respond."
         case .unreadable: "Spotify returned an unreadable playback response."
@@ -23,59 +21,40 @@ enum SpotifyReader {
     static let bundleID = "com.spotify.client"
 
     static func probe(applicationURL: URL) throws -> PlaybackReading {
-        try runScript(applicationURL: applicationURL, timeout: 120)
+        do {
+            return try reading(from: AppleScriptRunner.run(script, applicationURL: applicationURL, timeout: 120))
+        } catch let error as AppleScriptRunError {
+            return try handle(error)
+        }
     }
 
     static func read(applicationURL: URL, requestingPermission: Bool = false) async throws -> PlaybackReading {
         let timeout: TimeInterval = requestingPermission ? 120 : 5
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try runScript(applicationURL: applicationURL, timeout: timeout) })
-            }
+        do {
+            return try reading(from: await AppleScriptRunner.read(script, applicationURL: applicationURL, timeout: timeout))
+        } catch let error as AppleScriptRunError {
+            return try handle(error)
         }
     }
 
-    private static func runScript(applicationURL: URL, timeout: TimeInterval) throws -> PlaybackReading {
-        let path = applicationURL.path
-        guard FileManager.default.fileExists(atPath: path) else { throw SpotifyReadError.notInstalled }
-        let escapedPath = path.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-        let process = Process()
-        let stdout = Pipe()
-        let stderr = Pipe()
-        let finished = DispatchSemaphore(value: 0)
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", script.replacingOccurrences(of: "__SPOTIFY_PATH__", with: escapedPath)]
-        process.standardOutput = stdout
-        process.standardError = stderr
-        process.terminationHandler = { _ in finished.signal() }
-        try process.run()
-
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            process.waitUntilExit()
-            throw SpotifyReadError.timeout
-        }
-
-        let error = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        if process.terminationStatus != 0 {
-            if error.contains("(-1743)") { throw SpotifyReadError.permissionDenied }
-            if error.contains("(-600)") || error.contains("(-609)") { return .closed }
-            if error.contains("(-1712)") { throw SpotifyReadError.timeout }
-            throw SpotifyReadError.scriptFailed(error.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-
-        let output = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    private static func reading(from output: String) throws -> PlaybackReading {
         guard let result = PlaybackReading(scriptOutput: output) else { throw SpotifyReadError.unreadable }
         return result
     }
 
-    private static let script = """
-    if application "__SPOTIFY_PATH__" is not running then return "closed"
+    private static func handle(_ error: AppleScriptRunError) throws -> PlaybackReading {
+        switch error {
+        case .applicationUnavailable: return .closed
+        case .permissionDenied: throw SpotifyReadError.permissionDenied
+        case .timeout: throw SpotifyReadError.timeout
+        case .failed(let message): throw SpotifyReadError.scriptFailed(message)
+        }
+    }
 
-    tell application "__SPOTIFY_PATH__"
+    private static let script = """
+    if application "__APPLICATION_PATH__" is not running then return "closed"
+
+    tell application "__APPLICATION_PATH__"
         try
             set firstState to player state
             if firstState is stopped then return "idle"
